@@ -1,0 +1,233 @@
+name: Build Icon Pack
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.zip"
+      - "*.txt"
+      - ".github/workflows/build.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Generate Android project
+        run: |
+          cat > "$RUNNER_TEMP/gen.py" <<'PYEOF'
+          import os, re, sys, glob, zipfile, shutil
+          from xml.sax.saxutils import escape, quoteattr
+
+          def die(m): sys.exit("ОШИБКА: " + m)
+
+          zips = sorted(glob.glob("*.zip"), key=lambda p: (p.replace(".", " ").lower() not in ("icon pack zip", "iconpack zip"), p))
+          src = None
+          for p in zips:
+              z = zipfile.ZipFile(p)
+              if "icons.txt" in z.namelist():
+                  src = z
+                  break
+          if src is None: die("в корне нет ZIP с icons.txt")
+
+          if os.path.exists("промт.txt"):
+              prompt = open("промт.txt", encoding="utf-8-sig").read()
+          elif "промт.txt" in src.namelist():
+              prompt = src.read("промт.txt").decode("utf-8-sig")
+          else:
+              prompt = ""
+          block = prompt.split("=== НАСТРОЙКИ")[-1] if "=== НАСТРОЙКИ" in prompt else ""
+          def setting(key, default):
+              m = re.search(rf"^{key}:[ \t]*(.*)$", block, re.M)
+              return m[1].strip() if m and m[1].strip() else default
+          name = setting("Название", "Exported Icon Pack")
+          pkg = setting("Пакет", "ginlemon.iconpackstudio.exported")
+          if not re.fullmatch(r"[A-Za-z]\w*(\.[A-Za-z]\w*)+", pkg, re.A): die("неверный пакет: " + pkg)
+
+          root = "project"
+          main = root + "/app/src/main"
+          res = main + "/res"
+          for d in ("res/drawable-nodpi", "res/xml", "res/values", "assets", "java/iconpack/app"):
+              os.makedirs(f"{main}/{d}", exist_ok=True)
+          def write(path, text):
+              with open(path, "w", encoding="utf-8") as f: f.write(text)
+
+          icons = []
+          for n in src.namelist():
+              if n.endswith(".png"):
+                  if not re.fullmatch(r"[a-z][a-z0-9_]*\.png", n): die("неверное имя файла: " + n)
+                  write_to = f"{res}/drawable-nodpi/{n}"
+                  open(write_to, "wb").write(src.read(n))
+                  icons.append(n[:-4])
+
+          items, settings = [], None
+          for line in src.read("icons.txt").decode("utf-8-sig").splitlines():
+              if not line.strip(): continue
+              a, b, c = [x.strip() for x in line.split("|")]
+              if a == "@calendar":
+                  missing = [i for i in range(1, 32) if f"{c}{i}" not in icons]
+                  if missing: die(f"нет календарных иконок: {missing}")
+                  items.append(f'<calendar component={quoteattr("ComponentInfo{%s}" % b)} prefix={quoteattr(c)} />')
+                  continue
+              d = c[:-4]
+              if d not in icons: die("нет файла " + c)
+              items.append(f'<item component={quoteattr("ComponentInfo{%s}" % a)} drawable="{d}" />')
+              if a.startswith("com.android.settings/"): settings = d
+          if not settings: die("не найдена иконка Настроек")
+          shutil.copy(f"{res}/drawable-nodpi/{settings}.png", f"{res}/drawable-nodpi/app_logo.png")
+
+          head = '<?xml version="1.0" encoding="utf-8"?>\n'
+          appfilter = head + "<resources>\n" + "\n".join(items) + "\n</resources>\n"
+          drawable = head + '<resources>\n<version>1</version>\n<category title="All" />\n' + "".join(f'<item drawable="{i}" />\n' for i in icons) + "</resources>\n"
+          for folder in (f"{res}/xml", f"{main}/assets"):
+              write(folder + "/appfilter.xml", appfilter)
+              write(folder + "/drawable.xml", drawable)
+          arr = "".join(f"<item>{i}</item>\n" for i in icons)
+          write(f"{res}/values/icons.xml", head + f'<resources>\n<string-array name="icon_pack">\n{arr}</string-array>\n<string-array name="icons_preview">\n{arr}</string-array>\n</resources>\n')
+          label = escape(name).replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+          if label[0] in "@?": label = "\\" + label
+          write(f"{res}/values/strings.xml", head + f'<resources>\n<string name="app_name">{label}</string>\n<string name="info">Откройте лаунчер → Настройки → Набор значков и выберите этот пак.</string>\n</resources>\n')
+
+          def intent(action, *cats):
+              c = "".join(f'<category android:name="{x}" />' for x in cats)
+              return f'<intent-filter><action android:name="{action}" />{c}</intent-filter>\n'
+          M, D = "android.intent.action.MAIN", "android.intent.category.DEFAULT"
+          filters = (intent(M, "android.intent.category.LAUNCHER")
+              + intent("com.novalauncher.THEME", D)
+              + intent("org.adw.launcher.THEMES", D)
+              + intent("org.adw.launcher.icons.ACTION_PICK_ICON", D)
+              + intent("com.gau.go.launcherex.theme", D)
+              + intent(M, "com.anddoes.launcher.THEME")
+              + intent(M, "com.teslacoilsw.launcher.THEME")
+              + intent(M, "com.fede.launcher.THEME_ICONPACK"))
+          write(main + "/AndroidManifest.xml", head + f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <application android:allowBackup="true" android:icon="@drawable/app_logo" android:roundIcon="@drawable/app_logo" android:label="@string/app_name">
+          <activity android:name="iconpack.app.MainActivity" android:exported="true" android:theme="@android:style/Theme.DeviceDefault">
+          {filters}</activity>
+          </application>
+          </manifest>
+          ''')
+          write(main + "/java/iconpack/app/MainActivity.java", '''package iconpack.app;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  TextView text = new TextView(this);
+                  text.setText(R.string.info);
+                  text.setTextSize(18);
+                  text.setPadding(48, 96, 48, 48);
+                  setContentView(text);
+              }
+          }
+          ''')
+          write(root + "/settings.gradle", '''pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "IconPack"
+          include ":app"
+          ''')
+          write(root + "/build.gradle", 'plugins { id "com.android.application" version "8.5.2" apply false }\n')
+          write(root + "/app/build.gradle", f'''plugins {{ id "com.android.application" }}
+          android {{
+              namespace "iconpack.app"
+              compileSdk 34
+              defaultConfig {{
+                  applicationId "{pkg}"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "1")
+                  versionName "1.0"
+              }}
+              signingConfigs {{
+                  debug {{
+                      storeFile rootProject.file("debug.keystore")
+                      storePassword "android"
+                      keyAlias "androiddebugkey"
+                      keyPassword "android"
+                  }}
+              }}
+          }}
+          ''')
+          print(f"OK: {name} ({pkg}), иконок {len(icons)}, записей {len(items)}, логотип {settings}")
+          PYEOF
+          python3 "$RUNNER_TEMP/gen.py"
+          base64 -d > project/debug.keystore <<'KEYEOF'
+          MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWt
+          MIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUM
+          MCsEFCDTYCoQ8PxjSn1IqVK+V35NTYSaAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQB
+          KgQQKUx7SODUUV/Wnlvune5Y5gSCBNBZSAjbefHPrgKCJOqt1XFjmapw6poKScG5q8zZmvunO0XQ
+          La1n2YYp8X3vKfhT3gsp4hcs9EIw1Cp/4wffejtSVVJULbEKg1hom9QdSrHnnASi+ks9MLBbzROx
+          8+chJxSGqMfSCegJFbMwUpi9ynRvitg6txMDeJc3I/FXFTK2Mz64Qi9RuXba0iDS58EVgYwkzpDA
+          3JhRcrKh+DeYvmAiTd12baem4ZyC9LBGh2UGVjOlxuB1j+WZP19Ud1TbmTudTYQdTeqHzklsgz12
+          TePEhXmp8f/d1X5TTmnt2KyVEmJlmdaeEHNCrX8D1Fwz9ZjoK6pZTJZ29BrWqUo9vHsFETTpJDL5
+          hOtobx1RYkpxOmsmjBd67Gb/d2qpu8DYMupszF6cRtRCEGUtBWyJiVXJJYcU9KjYHUQXDrf73euD
+          qf2KBDyYFekrRP921duUYuVIFTYJk8OufizM/QSjyJsGXrRjg4X6AuYGop/LVf9W7BHK8MjWYcP6
+          Ym4dfHW8ujf77cbQ9/YI7+IwhdvNKUxpvN5RwHCBKiliyNhshDlzOnYURkjt/ObMotVzaKOAh67K
+          udEhB/NFEcho2hdQOIFEZogY8yiO74wrK3nm/GCP/bqivq6QCUHnDxIPRVBcoptM20FRQ1hgbN/K
+          FCDMkmRIqqGvpBTD+Y/kUr+t5Rl90aLCsS9Nfh7dDi1Q2TQRVgPSFiy9Zy5M08mpllBzeXynPP8j
+          UVxuKVvJhjguDqD5d6SHgVIBnlqnYoFgWFHcPyC3yzz/YcF4vQtNbqnVDfy5IlEUQAep/UdNbpTC
+          Jy8tHfiEuyG3ikV3Fuwc9OrwSYe209IeNvHgA/YQHXqrvqIJPDpgNM79o5wo5Ym40udicbF1RLtH
+          Bn1cGUhHbPGUc/ewEVNmSjtCfL1wJv0FuV1n/JK12hiZEg8hFo1SUWvI83bSlmDrhNTPSjtrq5lN
+          qd4JjUbd2nSl+L9PKdoF8Dxe1eopaFlxpJecyJrt26kYZOVvB7QS4kEmUapn09gwfGAe/eueRrNw
+          iHHAH6/VJlJJnsUy/CnTbCYwRCY6mCcF42DJ5rfo6q+C4cB0Y4oQNaXt6kXGGzVoRwahTSZMcflw
+          1gXihWvH+9zqttJMXJ4I4dve2/giptBpWkc6Kio6oxu0IEsoGJB48S00e/XzGtgDaBqpqF55cKuq
+          /2Scevfo/d44m/Oq1eHHBryARADhfeLbYQOcaYYeKzNxAYPAktglbYuiwSL7t//Axn5XncQYF3OO
+          mtwdXXVRviDlWhJLR/DMV4eoi0nQzanT+0iE9XdRX6WHW3hy/fFmXOIDpGtwuMlglifaGvKp98po
+          a3obJBYWQ9luN29yhMN6kvyeznWxo1QnyyVWXBhZ4E4EOdB8JED4WfvWYrj1LrxEJeN96MhgPoWj
+          ch5qI9/vW9gArQ3SVaHGTTI/YJjr2fi835ynEXQ6/cH6w5woQKYs6w2XLYG5oYe/zf7rIF3mUKzh
+          rsZU8Lu6sluwDjdL7OnMP9N9i8G211g0VgjaMV/ECePbcxNi7Ac+o4PkcmrFeYLQitFhCC474+C2
+          zylKTmvYpQof6gWAB38BF9nHnDOR4lL4tgfwIppoCPybYoHO+4fx0hmLyXo6GaAPh0U6OtSVdE3L
+          CzFSMC0GCSqGSIb3DQEJFDEgHh4AYQBuAGQAcgBvAGkAZABkAGUAYgB1AGcAawBlAHkwIQYJKoZI
+          hvcNAQkVMRQEElRpbWUgMTc5Nzk0Mzc3Mzc0MTCCBDEGCSqGSIb3DQEHBqCCBCIwggQeAgEAMIIE
+          FwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQjn6l5ORBlnpVya8yJ
+          kEiKpNl+IAICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEDMLTYHxeSUeFvW+QyLG
+          Av2AggOgzDi5fKgjRJ2Yp+yi08h6G+lEb6ML+VmX+P15mCEmRq9xqBFZZMLEtILL9dkFueL2AkK4
+          RVRDA3VL3Z+vk7dUVkWSR7vDlgOU1v/BfOr+DKSq2aBcOy9HLJocmpBIhxY7CkYysXzLDE5UwuQ/
+          atprviXugFuwDA5eNAC1pi9gnNL2H3lyM3yDPeWwv7rVXkpAK8K3ypP8Q7MtS3Vips/3gj4nHOOa
+          LgkmNGegG2B1rcvxTUKrvtYrFZJYHKmIOilOEVqK4VfVxAhvIa/D/fuii/jwHPug4gOxzXXqfSsC
+          BeJtj63lQKIFiALqH7lBN8AwJZ796AYeGo3DN2X679PkDOBMA6UyGAMWn6AE5+QJ1+xYoL67/7Lb
+          yC4mpw1Of/Qo5B2mUNGXVFOqWx0K0fkth8KaqPA80cRboiDqe+q1TVwN1m/UA2pfFJ51Yz+r3ZXc
+          De8/xT5PRvK76cQHTsN1MvVKgAtRkyEBaMR5ZL4ijXFn9VM5t9RqjVF5DnxX4j0euYsqUoqc2Gn0
+          czIFouKViI6T7xQMfHo82JOfgkxf2yapUUmf24J175GtHb587u7vNFuau3nKUNptPtgBvBPHDHhX
+          UoAe0ZGkHyw0yCopwRqNHj4VIH4kwldcbVNF0vzrZKouRwrFHUB7+mgH/TwKTkAroGlcBoTJJfXx
+          kryL+Z6lH0FcTiVpc0SK1fQHLNshpSX9EOmuoHhvlOOcg0BxEB0XujOWM7negsEQGK3fLOic+I5F
+          BhpaQWwKTBmuz5P9GriBEsyfYv6pSMUk7bp3RKMrmI9TQA7Lfbs00HI4XlBah9seEkpwvSiog6Rh
+          Jviw+yMr05Flx4CD1Djg0K9lbYR4NJlE7mQwaGJwy1an6JS8k3cIZCoNQyqm5PnuRm78MXvKADZP
+          bZjqHp086xka4S5p4j4gyCgnjWCa1v12+xHXXD+p2d5SqFb4wHTO0NgCIu3cOWXflW83EsiKj27V
+          9Z/iEkgkHAE+YyBCpf3e4JkXE2XmK04M2QIo+oKBnVtf12t2IxSSwThkYVuE1Rt/2/WLlgKk/hDZ
+          X13uUzCkNy16xIW3J+sgHeUB3ybKtjRuOdVU6fbs6XyqAk11AVTiOnoZKT0PrlFrERsasm4UHmua
+          6r2hxlmwx2ggetpZ/NKtD7EQyzbzXaC9TE7cb4+urhWxbK6+v3D7aszMswqMMgY28vN8Urt6rfth
+          EMV3tBcNZACpcH/xamMCQ8T7EfQRQTBNMDEwDQYJYIZIAWUDBAIBBQAEIALBgPyEbCZwj3QG2Qxm
+          quDuq8ilgkkJqvw+GAYL///aBBSP4vhWe75TByyaoILLX7I3YKQgfgICJxA=
+          KEYEOF
+
+      - name: Build APK
+        run: gradle -p project assembleDebug --no-daemon
+
+      - name: Check APK
+        run: |
+          test -s project/app/build/outputs/apk/debug/app-debug.apk
+          cp project/app/build/outputs/apk/debug/app-debug.apk IconPack.apk
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" IconPack.apk --title "Icon Pack build ${{ github.run_number }}" --notes "APK" --target "$GITHUB_SHA"
+        
